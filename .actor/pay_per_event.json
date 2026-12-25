@@ -1,0 +1,12 @@
+{
+  "record-emitted": {
+    "eventTitle": "Regulatory record emitted",
+    "eventDescription": "Charged per valid NEW, CHANGED, or matched regulatory record returned in a batch Actor run. Zero charge on errors, rate limits, or empty results.",
+    "eventPriceUsd": 0.005
+  },
+  "mcp-diff-query": {
+    "eventTitle": "MCP regulatory diff query",
+    "eventDescription": "Charged once per valid non-empty MCP tools/call response returning FDA or SEC EDGAR records. Zero charge on empty results, invalid queries, or upstream errors.",
+    "eventPriceUsd": 0.02
+  }
+}

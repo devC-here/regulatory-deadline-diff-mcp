@@ -1,0 +1,19 @@
+{
+  "actorSpecification": 1,
+  "name": "regulatory-deadline-diff-mcp",
+  "title": "Regulatory Deadline Diff MCP (FDA 510(k), Recalls, Approvals & SEC 8-K)",
+  "description": "Lightweight 256 MB HTTP Actor & Standby MCP Server tracking NEW and CHANGED FDA 510(k) clearances, Drug Enforcement recalls, Drugs@FDA approvals, and SEC EDGAR 8-K filings with persistent SHA-256 diff snapshots and zero-ghost-charge Pay-Per-Event billing.",
+  "version": "1.0",
+  "usesStandbyMode": true,
+  "webServerMcpPath": "/mcp",
+  "input": "./input_schema.json",
+  "dockerfile": "../Dockerfile",
+  "readme": "../README.md",
+  "minMemoryMbytes": 256,
+  "maxMemoryMbytes": 512,
+  "defaultRunOptions": {
+    "memoryMbytes": 256,
+    "timeoutSecs": 300,
+    "build": "latest"
+  }
+}

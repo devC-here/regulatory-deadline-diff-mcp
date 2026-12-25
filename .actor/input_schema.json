@@ -1,0 +1,104 @@
+{
+  "title": "Regulatory Deadline Diff MCP Input",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "source": {
+      "title": "Data Source",
+      "type": "string",
+      "description": "Regulatory feed to query. Select 'all' to run all three openFDA feeds (plus SEC EDGAR when cikList is provided).",
+      "enum": [
+        "fda_510k",
+        "fda_recalls",
+        "fda_approvals",
+        "sec_8k",
+        "all"
+      ],
+      "default": "fda_510k",
+      "editor": "select"
+    },
+    "search": {
+      "title": "Search Query",
+      "type": "string",
+      "description": "Optional keyword (e.g. 'infusion pump', 'Class I', 'Pfizer') or openFDA field expression (e.g. 'classification:\"Class I\"'). Also filters SEC filing metadata when source is sec_8k.",
+      "editor": "textfield"
+    },
+    "cikList": {
+      "title": "SEC CIK List",
+      "type": "array",
+      "description": "SEC Central Index Keys (1-to-10 digits, automatically zero-padded). Required when source is 'sec_8k'; optional when source is 'all'.",
+      "editor": "stringList",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "secForms": {
+      "title": "SEC Form Types",
+      "type": "array",
+      "description": "SEC filing form codes to include (defaults to ['8-K']). Also supports '8-K/A', '10-K', '10-Q', 'S-1', etc.",
+      "editor": "stringList",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "8-K"
+      ]
+    },
+    "daysBack": {
+      "title": "Lookback Window (Days)",
+      "type": "integer",
+      "description": "Number of calendar days back from today (UTC) to query.",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 3650
+    },
+    "limit": {
+      "title": "Max Records per Source",
+      "type": "integer",
+      "description": "Maximum normalized records returned per source (1 to 100).",
+      "default": 25,
+      "minimum": 1,
+      "maximum": 100
+    },
+    "onlyNew": {
+      "title": "Only Emit NEW or CHANGED Records",
+      "type": "boolean",
+      "description": "When true, compares SHA-256 record hashes against the persistent snapshot and returns only NEW or CHANGED records (with changed_fields). When false, returns all matched records annotated with diff_status.",
+      "default": true
+    },
+    "dryRun": {
+      "title": "Dry Run (Do Not Update Snapshot)",
+      "type": "boolean",
+      "description": "When true, computes diffs without persisting snapshot mutations.",
+      "default": false
+    },
+    "snapshotKey": {
+      "title": "Snapshot Key",
+      "type": "string",
+      "description": "Logical key isolating diff state (e.g. 'cardio-510k', 'portfolio-sec'). Sanitized to [a-zA-Z0-9._-].",
+      "default": "default",
+      "editor": "textfield"
+    },
+    "snapshotStoreName": {
+      "title": "Apify Key-Value Store Name",
+      "type": "string",
+      "description": "Optional named Apify Key-Value store for cross-run snapshot persistence (defaults to 'regulatory-diff-snapshots' on Apify platform).",
+      "editor": "textfield"
+    },
+    "secUserAgent": {
+      "title": "SEC EDGAR User-Agent",
+      "type": "string",
+      "description": "Required by SEC Fair Access Policy for sec_8k queries. Must include your app/org name and a real contact email (no placeholder domains like example.com), e.g. 'AcmeCompliance/1.0 regulatory@acme-med.org'. Also reads SEC_USER_AGENT env var.",
+      "editor": "textfield"
+    },
+    "openFdaApiKey": {
+      "title": "openFDA API Key (Optional)",
+      "type": "string",
+      "description": "Optional free openFDA API key for higher rate limits (120k req/day vs 1k req/day). Also reads OPENFDA_API_KEY env var. Never logged or emitted.",
+      "editor": "textfield",
+      "isSecret": true
+    }
+  },
+  "required": []
+}

@@ -1,0 +1,30 @@
+{
+  "name": "regulatory-deadline-diff-mcp",
+  "version": "1.0.0",
+  "description": "Zero-bloat 256MB HTTP Apify Actor & Standby MCP Server for FDA 510(k), Drug Recalls, Drugs@FDA Approvals, and SEC EDGAR 8-K change-diff alerts.",
+  "type": "module",
+  "main": "src/main.mjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "apify": "^3.2.0"
+  },
+  "keywords": [
+    "apify",
+    "mcp",
+    "openfda",
+    "fda-510k",
+    "fda-recalls",
+    "drugsfda",
+    "sec-edgar",
+    "8-k",
+    "regulatory",
+    "diff"
+  ],
+  "license": "MIT"
+}
