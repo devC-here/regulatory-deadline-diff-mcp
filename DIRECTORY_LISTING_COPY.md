@@ -1,6 +1,6 @@
 # Free Directory Listing Copy — `regulatory-deadline-diff-mcp`
 
-Submit after running `apify login && apify push` and replacing `<APIFY_ACTOR_URL>` and `<STANDBY_MCP_URL>` with your live Apify Store links.
+Live Actor `gtzm0YJMVTjiqrxmY` (`content_lease_szm`) built & Standby-enabled (`2026-12-26`). Standby MCP URL: `https://content-lease-szm--regulatory-deadline-diff-mcp.apify.actor/mcp` (intended Store URL once published: `https://apify.com/content_lease_szm/regulatory-deadline-diff-mcp`).
 
 ---
 
