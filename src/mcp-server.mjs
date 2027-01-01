@@ -222,7 +222,7 @@ export function createMcpServer(options = {}) {
     defaultOpenFdaApiKey = '',
   } = options;
 
-  async function handleJsonRpcMessage(message) {
+  async function handleJsonRpcMessage(message, requestId) {
     if (!message || typeof message !== 'object' || Array.isArray(message)) {
       return jsonRpcError(null, -32600, 'Invalid Request: expected JSON-RPC 2.0 object.');
     }
@@ -290,9 +290,24 @@ export function createMcpServer(options = {}) {
           sleepImpl,
           now: nowImpl(),
           billingEvent: 'mcp-diff-query',
+          requestId,
           defaultSecUserAgent,
           defaultOpenFdaApiKey,
         });
+
+        const chargeBlocked = Boolean(
+          result.stats?.truncated_by_charge_limit
+          && result.billing?.charge_limit_reached
+          && result.billing?.charged_count === 0,
+        );
+        const payload = chargeBlocked
+          ? {
+              ...result,
+              error: 'Apify Pay-Per-Event spend limit reached; increase maxTotalChargeUsd to receive diff records.',
+              code: 'CHARGE_LIMIT_REACHED',
+              errorCode: 'CHARGE_LIMIT_REACHED',
+            }
+          : result;
 
         return isNotification
           ? null
@@ -300,11 +315,11 @@ export function createMcpServer(options = {}) {
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify(result, null, 2),
+                  text: JSON.stringify(payload, null, 2),
                 },
               ],
-              structuredContent: result,
-              isError: false,
+              structuredContent: payload,
+              isError: chargeBlocked,
             });
       } catch (err) {
         const errorPayload = {
@@ -338,17 +353,17 @@ export function createMcpServer(options = {}) {
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
-        Allow: 'GET, POST, OPTIONS',
+        Allow: 'GET, HEAD, POST, DELETE, OPTIONS',
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Content-Type, Accept, Mcp-Session-Id, Authorization',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Accept, Mcp-Session-Id, Authorization, X-Actor-Request-Id',
+        'Access-Control-Allow-Methods': 'GET, HEAD, POST, DELETE, OPTIONS',
       });
       res.end();
       return;
     }
 
-    if (req.method === 'GET' && (pathname === '/health' || pathname === '/')) {
-      sendJson(res, 200, {
+    if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/health' || pathname === '/')) {
+      const healthPayload = {
         status: 'ok',
         service: SERVER_NAME,
         version: SERVER_VERSION,
@@ -356,7 +371,18 @@ export function createMcpServer(options = {}) {
         mcpPath: '/mcp',
         standby: true,
         tools: MCP_TOOLS.map((t) => t.name),
-      });
+      };
+      if (req.method === 'HEAD') {
+        const body = JSON.stringify(healthPayload);
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': Buffer.byteLength(body, 'utf8'),
+          'Cache-Control': 'no-store',
+        });
+        res.end();
+        return;
+      }
+      sendJson(res, 200, healthPayload);
       return;
     }
 
@@ -389,6 +415,11 @@ export function createMcpServer(options = {}) {
         return;
       }
 
+      const rawRequestId = req.headers['x-actor-request-id'];
+      const requestId = typeof rawRequestId === 'string' && rawRequestId.trim()
+        ? rawRequestId.trim()
+        : undefined;
+
       if (Array.isArray(payload)) {
         if (payload.length === 0) {
           sendJson(res, 400, jsonRpcError(null, -32600, 'Invalid Request: empty batch.'));
@@ -396,7 +427,7 @@ export function createMcpServer(options = {}) {
         }
         const responses = [];
         for (const item of payload) {
-          const out = await handleJsonRpcMessage(item);
+          const out = await handleJsonRpcMessage(item, requestId);
           if (out !== null) responses.push(out);
         }
         if (responses.length === 0) {
@@ -408,7 +439,7 @@ export function createMcpServer(options = {}) {
         return;
       }
 
-      const response = await handleJsonRpcMessage(payload);
+      const response = await handleJsonRpcMessage(payload, requestId);
       if (response === null) {
         res.writeHead(202);
         res.end();

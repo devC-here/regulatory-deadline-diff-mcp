@@ -22,7 +22,7 @@ export const EVENT_PRICES_USD = {
   'mcp-diff-query': 0.02,
 };
 
-async function chargeIfBillable(actor, eventName, count) {
+async function chargeIfBillable(actor, eventName, count, requestId) {
   const qty = Number(count);
   const unitPrice = EVENT_PRICES_USD[eventName] ?? 0;
   if (!eventName || !Number.isFinite(qty) || qty <= 0) {
@@ -43,8 +43,13 @@ async function chargeIfBillable(actor, eventName, count) {
       charge_limit_reached: false,
     };
   }
-  const chargeRes = await actor.charge({ eventName, count: qty });
-  const chargedCount = Number(chargeRes?.chargedCount ?? qty);
+  const chargeParams = { eventName, count: qty, ...(requestId ? { requestId } : {}) };
+  const chargeRes = await actor.charge(chargeParams);
+  const rawCharged = chargeRes?.chargedCount;
+  const parsedCharged = rawCharged === undefined || rawCharged === null ? qty : Number(rawCharged);
+  const chargedCount = Number.isFinite(parsedCharged)
+    ? Math.max(0, Math.min(qty, Math.floor(parsedCharged)))
+    : 0;
   return {
     event_name: eventName,
     charged_count: chargedCount,
@@ -70,6 +75,7 @@ export async function executeRegulatoryDiff({
   sleepImpl,
   now = new Date(),
   billingEvent = 'record-emitted',
+  requestId = undefined,
   defaultSecUserAgent = '',
   defaultOpenFdaApiKey = '',
 } = {}) {
@@ -174,6 +180,7 @@ export async function executeRegulatoryDiff({
     snapshotKey,
     onlyNew,
     dryRun,
+    persistSnapshot: false,
     now,
   });
 
@@ -183,12 +190,44 @@ export async function executeRegulatoryDiff({
     ? (emittedCount > 0 ? 1 : 0)
     : emittedCount;
 
-  const billing = await chargeIfBillable(actor, billingEvent, chargeQty);
+  const billing = await chargeIfBillable(actor, billingEvent, chargeQty, requestId);
+  const activeBillingAttempted = Boolean(actor && typeof actor.charge === 'function' && chargeQty > 0);
+  // Only truncate when the platform reports a spend-cap hit or a positive partial charge;
+  // non-PPE SDK runs return { chargedCount: 0, eventChargeLimitReached: false } and must still deliver.
+  let deliveredRecords = diffResult.records;
+  let truncatedByChargeLimit = false;
+  if (billingEvent === 'mcp-diff-query') {
+    if (emittedCount > 0 && activeBillingAttempted && billing.charge_limit_reached && billing.charged_count === 0) {
+      deliveredRecords = [];
+      truncatedByChargeLimit = true;
+    }
+  } else if (
+    emittedCount > 0
+    && activeBillingAttempted
+    && ((billing.charge_limit_reached && billing.charged_count < chargeQty)
+      || (billing.charged_count > 0 && billing.charged_count < chargeQty))
+  ) {
+    deliveredRecords = diffResult.records.slice(0, billing.charged_count);
+    truncatedByChargeLimit = deliveredRecords.length < emittedCount;
+  }
+
+  const deliveredRecordIds = deliveredRecords.map((record) => record.record_id);
+  const { snapshotUpdated, snapshotSize } = dryRun
+    ? { snapshotUpdated: false, snapshotSize: diffResult.stats.snapshot_size }
+    : await diffResult.commitSnapshot(deliveredRecordIds);
+
+  const stats = {
+    ...diffResult.stats,
+    emitted_count: deliveredRecords.length,
+    snapshot_updated: snapshotUpdated,
+    snapshot_size: snapshotSize,
+    truncated_by_charge_limit: truncatedByChargeLimit,
+  };
 
   return {
     source,
-    records: diffResult.records,
-    stats: diffResult.stats,
+    records: deliveredRecords,
+    stats,
     sources: sourceSummaries,
     billing,
     warnings,

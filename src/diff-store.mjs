@@ -4,6 +4,42 @@ import { atomicWriteJson } from './apify-adapter.mjs';
 
 export const DEFAULT_MAX_SNAPSHOT_ENTRIES = 50_000;
 
+const KV_SNAPSHOT_LOCKS = new WeakMap();
+const FILE_SNAPSHOT_LOCKS = new Map();
+
+function getSnapshotLockBucket(kvStore, snapshotFilePath) {
+  if (kvStore && typeof kvStore === 'object') {
+    let bucket = KV_SNAPSHOT_LOCKS.get(kvStore);
+    if (!bucket) {
+      bucket = new Map();
+      KV_SNAPSHOT_LOCKS.set(kvStore, bucket);
+    }
+    return { bucket, key: snapshotFilePath ? `${snapshotFilePath}::` : '' };
+  }
+  return { bucket: FILE_SNAPSHOT_LOCKS, key: `${String(snapshotFilePath ?? '')}::` };
+}
+
+async function withSnapshotLock(kvStore, snapshotFilePath, kvRecordKey, fn) {
+  const { bucket, key } = getSnapshotLockBucket(kvStore, snapshotFilePath);
+  const lockKey = `${key}${kvRecordKey}`;
+  const prev = bucket.get(lockKey) ?? Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate, () => gate);
+  bucket.set(lockKey, chained);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (bucket.get(lockKey) === chained) {
+      bucket.delete(lockKey);
+    }
+  }
+}
+
 const VOLATILE_FIELDS = new Set([
   'diff_status',
   'changed_fields',
@@ -151,6 +187,7 @@ export async function applyDiff({
   snapshotKey = 'default',
   onlyNew = true,
   dryRun = false,
+  persistSnapshot = true,
   maxEntries = DEFAULT_MAX_SNAPSHOT_ENTRIES,
   now = new Date(),
 } = {}) {
@@ -159,15 +196,15 @@ export async function applyDiff({
   const timestamp = (now instanceof Date ? now : new Date(now)).toISOString();
 
   const existingRaw = await readSnapshot({ kvStore, snapshotFilePath, kvRecordKey });
-  const existed = existingRaw !== null;
-  const snapshotMap = normalizeStoredEntries(existingRaw);
+  let snapshotExists = existingRaw !== null;
+  let baseSnapshotMap = normalizeStoredEntries(existingRaw);
+  const pendingUpdates = new Map();
 
   const seenIds = new Set();
   const annotated = [];
   let newCount = 0;
   let changedCount = 0;
   let unchangedCount = 0;
-  let snapshotMutated = false;
 
   for (const record of records ?? []) {
     const recordId = String(record?.record_id ?? '').trim();
@@ -179,17 +216,16 @@ export async function applyDiff({
       .update(stableStringify(canonical), 'utf8')
       .digest('hex');
 
-    const prev = snapshotMap.get(recordId);
+    const prev = baseSnapshotMap.get(recordId);
 
     if (!prev) {
       newCount++;
-      snapshotMutated = true;
       annotated.push({
         ...record,
         diff_status: 'NEW',
         changed_fields: [],
       });
-      snapshotMap.set(recordId, {
+      pendingUpdates.set(recordId, {
         hash: currentHash,
         fields: canonical,
         updatedAt: timestamp,
@@ -203,7 +239,6 @@ export async function applyDiff({
       });
     } else {
       changedCount++;
-      snapshotMutated = true;
       const { changedFields, fieldChanges } = diffRecordFields(prev.fields, canonical);
       annotated.push({
         ...record,
@@ -211,7 +246,7 @@ export async function applyDiff({
         changed_fields: changedFields,
         ...(changedFields.length > 0 ? { field_changes: fieldChanges } : {}),
       });
-      snapshotMap.set(recordId, {
+      pendingUpdates.set(recordId, {
         hash: currentHash,
         fields: canonical,
         updatedAt: timestamp,
@@ -223,25 +258,86 @@ export async function applyDiff({
     ? annotated.filter((item) => item.diff_status !== 'UNCHANGED')
     : annotated;
 
-  let snapshotUpdated = false;
-  if (!dryRun && (kvStore || snapshotFilePath) && (snapshotMutated || !existed)) {
-    pruneSnapshotMap(snapshotMap, maxEntries);
-    const serializedRecords = {};
-    for (const [id, entry] of snapshotMap.entries()) {
-      serializedRecords[id] = entry;
+  async function commitSnapshot(deliveredIds = null) {
+    if (dryRun || !(kvStore || snapshotFilePath)) {
+      return {
+        snapshotUpdated: false,
+        snapshotSize: baseSnapshotMap.size,
+      };
     }
-    await writeSnapshot({
-      kvStore,
-      snapshotFilePath,
-      kvRecordKey,
-      payload: {
-        version: 1,
-        snapshotKey: safeKey,
-        updatedAt: timestamp,
-        records: serializedRecords,
-      },
+
+    return withSnapshotLock(kvStore, snapshotFilePath, kvRecordKey, async () => {
+      const commitAll = deliveredIds === null;
+      const allowSet = commitAll
+        ? null
+        : (deliveredIds instanceof Set
+            ? deliveredIds
+            : new Set([...deliveredIds].map((id) => String(id ?? '').trim()).filter(Boolean)));
+
+      const committedIds = [];
+      for (const id of pendingUpdates.keys()) {
+        if (commitAll || allowSet.has(id)) {
+          committedIds.push(id);
+        }
+      }
+
+      // Re-read the latest persisted snapshot under lock to avoid clobbering concurrent writers
+      const latestRaw = await readSnapshot({ kvStore, snapshotFilePath, kvRecordKey });
+      const latestExists = latestRaw !== null;
+      const nextMap = normalizeStoredEntries(latestRaw);
+      const shouldPersist = commitAll
+        ? (committedIds.length > 0 || !latestExists)
+        : committedIds.length > 0;
+
+      if (!shouldPersist) {
+        baseSnapshotMap = nextMap;
+        snapshotExists = latestExists;
+        return {
+          snapshotUpdated: false,
+          snapshotSize: baseSnapshotMap.size,
+        };
+      }
+
+      for (const id of committedIds) {
+        nextMap.set(id, pendingUpdates.get(id));
+      }
+
+      pruneSnapshotMap(nextMap, maxEntries);
+      const serializedRecords = {};
+      for (const [id, entry] of nextMap.entries()) {
+        serializedRecords[id] = entry;
+      }
+      await writeSnapshot({
+        kvStore,
+        snapshotFilePath,
+        kvRecordKey,
+        payload: {
+          version: 1,
+          snapshotKey: safeKey,
+          updatedAt: timestamp,
+          records: serializedRecords,
+        },
+      });
+
+      baseSnapshotMap = nextMap;
+      snapshotExists = true;
+      for (const id of committedIds) {
+        pendingUpdates.delete(id);
+      }
+
+      return {
+        snapshotUpdated: true,
+        snapshotSize: baseSnapshotMap.size,
+      };
     });
-    snapshotUpdated = true;
+  }
+
+  let snapshotUpdated = false;
+  let snapshotSize = baseSnapshotMap.size;
+  if (persistSnapshot) {
+    const committed = await commitSnapshot(null);
+    snapshotUpdated = committed.snapshotUpdated;
+    snapshotSize = committed.snapshotSize;
   }
 
   return {
@@ -256,7 +352,8 @@ export async function applyDiff({
       dry_run: Boolean(dryRun),
       snapshot_key: safeKey,
       snapshot_updated: snapshotUpdated,
-      snapshot_size: snapshotMap.size,
+      snapshot_size: snapshotSize,
     },
+    commitSnapshot,
   };
 }

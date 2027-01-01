@@ -743,6 +743,22 @@ test('MCP Streamable HTTP server handles /health, initialize, notifications, too
     const rootRes = await fetch(`${baseUrl}/`);
     assert.equal(rootRes.status, 200);
 
+    // HEAD / and HEAD /health return 200 with empty body, and OPTIONS advertises HEAD
+    const headRoot = await fetch(`${baseUrl}/`, { method: 'HEAD' });
+    assert.equal(headRoot.status, 200);
+    assert.equal(await headRoot.text(), '');
+    assert.match(headRoot.headers.get('content-type') ?? '', /application\/json/);
+
+    const headHealth = await fetch(`${baseUrl}/health`, { method: 'HEAD' });
+    assert.equal(headHealth.status, 200);
+    assert.equal(await headHealth.text(), '');
+    assert.match(headHealth.headers.get('content-type') ?? '', /application\/json/);
+
+    const optionsRes = await fetch(`${baseUrl}/health`, { method: 'OPTIONS' });
+    assert.equal(optionsRes.status, 204);
+    assert.match(optionsRes.headers.get('allow') ?? '', /\bHEAD\b/);
+    assert.match(optionsRes.headers.get('access-control-allow-methods') ?? '', /\bHEAD\b/);
+
     // POST /mcp helper
     const rpc = async (body) => {
       const res = await fetch(`${baseUrl}/mcp`, {
@@ -904,5 +920,377 @@ test('loadApifyActor falls back cleanly to local shim with zero node_modules', a
     await actor.exit({ statusMessage: 'ok' });
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('spend-cap protection: record-emitted chargedCount=0 emits 0 and preserves snapshot for retry', async () => {
+  let limitActive = true;
+  const actor = createLocalActorShim({ inMemory: true });
+  const defaultCharge = actor.charge.bind(actor);
+  actor.charge = async (params) => {
+    if (limitActive) {
+      actor._charges.push({ ...params, limited: true });
+      return { chargedCount: 0, eventChargeLimitReached: true };
+    }
+    return defaultCharge(params);
+  };
+  const kvStore = await actor.openKeyValueStore('default');
+
+  const fetchImpl = async () =>
+    jsonResponse({
+      meta: { results: { total: 2 } },
+      results: [
+        { k_number: 'K261101', applicant: 'A', device_name: 'Device 1', decision_date: '20261222' },
+        { k_number: 'K261102', applicant: 'B', device_name: 'Device 2', decision_date: '20261223' },
+      ],
+    });
+
+  const blocked = await executeRegulatoryDiff({
+    input: { source: 'fda_510k', onlyNew: true, snapshotKey: 'cap-batch' },
+    actor,
+    kvStore,
+    fetchImpl,
+    sleepImpl: noSleep,
+    now: FIXED_NOW,
+    billingEvent: 'record-emitted',
+  });
+  assert.equal(blocked.records.length, 0);
+  assert.equal(blocked.stats.emitted_count, 0);
+  assert.equal(blocked.stats.snapshot_updated, false);
+  assert.equal(blocked.stats.truncated_by_charge_limit, true);
+  assert.equal(blocked.billing.charged_count, 0);
+  assert.equal(blocked.billing.charge_limit_reached, true);
+  assert.equal(await kvStore.getValue('snapshot-cap-batch'), null);
+
+  limitActive = false;
+  const retried = await executeRegulatoryDiff({
+    input: { source: 'fda_510k', onlyNew: true, snapshotKey: 'cap-batch' },
+    actor,
+    kvStore,
+    fetchImpl,
+    sleepImpl: noSleep,
+    now: FIXED_NOW,
+    billingEvent: 'record-emitted',
+  });
+  assert.equal(retried.records.length, 2);
+  assert.ok(retried.records.every((r) => r.diff_status === 'NEW'));
+  assert.equal(retried.stats.emitted_count, 2);
+  assert.equal(retried.stats.snapshot_updated, true);
+  assert.equal(retried.stats.truncated_by_charge_limit, false);
+  assert.equal(retried.billing.charged_count, 2);
+
+  const saved = await kvStore.getValue('snapshot-cap-batch');
+  assert.deepEqual(Object.keys(saved.records).sort(), ['fda_510k:K261101', 'fda_510k:K261102']);
+});
+
+test('spend-cap protection: mcp-diff-query chargedCount=0 emits 0 and preserves snapshot for retry', async () => {
+  let limitActive = true;
+  const actor = createLocalActorShim({ inMemory: true });
+  const defaultCharge = actor.charge.bind(actor);
+  actor.charge = async (params) => {
+    if (limitActive) {
+      actor._charges.push({ ...params, limited: true });
+      return { chargedCount: 0, eventChargeLimitReached: true };
+    }
+    return defaultCharge(params);
+  };
+  const kvStore = await actor.openKeyValueStore('mcp');
+
+  let recallStatus = 'Ongoing';
+  const fetchImpl = async () =>
+    jsonResponse({
+      meta: { results: { total: 1 } },
+      results: [
+        {
+          recall_number: 'D-7777-2026',
+          event_id: '77777',
+          classification: 'Class I',
+          status: recallStatus,
+          recalling_firm: 'SafeMed',
+          reason_for_recall: 'Labeling issue',
+          product_description: 'Tab 10mg',
+          report_date: '20261220',
+          distribution_pattern: 'US',
+          state: 'NY',
+          country: 'US',
+        },
+      ],
+    });
+
+  // 1) Initial NEW blocked on cap -> snapshot stays null
+  const blockedNew = await executeRegulatoryDiff({
+    input: { source: 'fda_recalls', onlyNew: true, snapshotKey: 'cap-mcp' },
+    actor,
+    kvStore,
+    fetchImpl,
+    sleepImpl: noSleep,
+    now: FIXED_NOW,
+    billingEvent: 'mcp-diff-query',
+  });
+  assert.equal(blockedNew.records.length, 0);
+  assert.equal(blockedNew.stats.emitted_count, 0);
+  assert.equal(blockedNew.stats.snapshot_updated, false);
+  assert.equal(blockedNew.stats.truncated_by_charge_limit, true);
+  assert.equal(blockedNew.billing.charged_count, 0);
+  assert.equal(await kvStore.getValue('snapshot-cap-mcp'), null);
+
+  // 2) Funded retry succeeds and persists Ongoing snapshot
+  limitActive = false;
+  const fundedNew = await executeRegulatoryDiff({
+    input: { source: 'fda_recalls', onlyNew: true, snapshotKey: 'cap-mcp' },
+    actor,
+    kvStore,
+    fetchImpl,
+    sleepImpl: noSleep,
+    now: FIXED_NOW,
+    billingEvent: 'mcp-diff-query',
+  });
+  assert.equal(fundedNew.records.length, 1);
+  assert.equal(fundedNew.records[0].diff_status, 'NEW');
+  assert.equal(fundedNew.stats.snapshot_updated, true);
+  assert.equal(fundedNew.stats.truncated_by_charge_limit, false);
+  assert.equal(fundedNew.billing.charged_count, 1);
+  const ongoingSnap = await kvStore.getValue('snapshot-cap-mcp');
+  assert.equal(ongoingSnap.records['fda_recalls:D-7777-2026'].fields.status, 'Ongoing');
+
+  // 3) CHANGED record blocked on cap -> existing Ongoing snapshot stays untouched
+  recallStatus = 'Completed';
+  limitActive = true;
+  const blockedChanged = await executeRegulatoryDiff({
+    input: { source: 'fda_recalls', onlyNew: true, snapshotKey: 'cap-mcp' },
+    actor,
+    kvStore,
+    fetchImpl,
+    sleepImpl: noSleep,
+    now: FIXED_NOW,
+    billingEvent: 'mcp-diff-query',
+  });
+  assert.equal(blockedChanged.records.length, 0);
+  assert.equal(blockedChanged.stats.snapshot_updated, false);
+  assert.equal(blockedChanged.stats.truncated_by_charge_limit, true);
+  const stillOngoing = await kvStore.getValue('snapshot-cap-mcp');
+  assert.equal(stillOngoing.records['fda_recalls:D-7777-2026'].fields.status, 'Ongoing');
+});
+
+test('spend-cap protection: partial chargedCount=1 of 3 emits 1 and persists only that record', async () => {
+  let chargeCap = 1;
+  const actor = createLocalActorShim({ inMemory: true });
+  actor.charge = async ({ eventName, count }) => {
+    const allowed = Math.min(count, chargeCap);
+    actor._charges.push({ eventName, count: allowed });
+    return {
+      chargedCount: allowed,
+      eventChargeLimitReached: allowed < count,
+    };
+  };
+  const kvStore = await actor.openKeyValueStore('default');
+
+  const fetchImpl = async () =>
+    jsonResponse({
+      meta: { results: { total: 3 } },
+      results: [
+        { k_number: 'K262001', applicant: 'A', device_name: 'D1', decision_date: '20261221' },
+        { k_number: 'K262002', applicant: 'B', device_name: 'D2', decision_date: '20261222' },
+        { k_number: 'K262003', applicant: 'C', device_name: 'D3', decision_date: '20261223' },
+      ],
+    });
+
+  const partial = await executeRegulatoryDiff({
+    input: { source: 'fda_510k', onlyNew: true, snapshotKey: 'cap-partial' },
+    actor,
+    kvStore,
+    fetchImpl,
+    sleepImpl: noSleep,
+    now: FIXED_NOW,
+    billingEvent: 'record-emitted',
+  });
+  assert.equal(partial.records.length, 1);
+  assert.equal(partial.stats.emitted_count, 1);
+  assert.equal(partial.stats.snapshot_updated, true);
+  assert.equal(partial.stats.snapshot_size, 1);
+  assert.equal(partial.stats.truncated_by_charge_limit, true);
+  assert.equal(partial.billing.charged_count, 1);
+  assert.equal(partial.billing.charge_limit_reached, true);
+
+  const deliveredFirstId = partial.records[0].record_id;
+  const snapAfterPartial = await kvStore.getValue('snapshot-cap-partial');
+  assert.deepEqual(Object.keys(snapAfterPartial.records), [deliveredFirstId]);
+
+  chargeCap = 10;
+  const retry = await executeRegulatoryDiff({
+    input: { source: 'fda_510k', onlyNew: true, snapshotKey: 'cap-partial' },
+    actor,
+    kvStore,
+    fetchImpl,
+    sleepImpl: noSleep,
+    now: FIXED_NOW,
+    billingEvent: 'record-emitted',
+  });
+  assert.equal(retry.records.length, 2);
+  assert.ok(retry.records.every((r) => r.diff_status === 'NEW'));
+  assert.ok(!retry.records.some((r) => r.record_id === deliveredFirstId));
+  assert.equal(retry.stats.unchanged_count, 1);
+  assert.equal(retry.stats.new_count, 2);
+  assert.equal(retry.stats.emitted_count, 2);
+  assert.equal(retry.stats.snapshot_updated, true);
+  assert.equal(retry.stats.snapshot_size, 3);
+  assert.equal(retry.stats.truncated_by_charge_limit, false);
+  assert.equal(retry.billing.charged_count, 2);
+
+  const snapAfterRetry = await kvStore.getValue('snapshot-cap-partial');
+  assert.equal(Object.keys(snapAfterRetry.records).length, 3);
+});
+
+test('non-PPE Actor.charge() { chargedCount: 0, eventChargeLimitReached: false } still delivers records', async () => {
+  const actor = createLocalActorShim({ inMemory: true });
+  actor.charge = async () => ({ chargedCount: 0, eventChargeLimitReached: false });
+  const kvStore = await actor.openKeyValueStore('default');
+  const fetchImpl = async () =>
+    jsonResponse({
+      meta: { results: { total: 2 } },
+      results: [
+        { k_number: 'K263001', applicant: 'A', device_name: 'D1', decision_date: '20261221' },
+        { k_number: 'K263002', applicant: 'B', device_name: 'D2', decision_date: '20261222' },
+      ],
+    });
+
+  const batch = await executeRegulatoryDiff({
+    input: { source: 'fda_510k', onlyNew: true, snapshotKey: 'non-ppe-batch' },
+    actor,
+    kvStore,
+    fetchImpl,
+    sleepImpl: noSleep,
+    now: FIXED_NOW,
+    billingEvent: 'record-emitted',
+  });
+  assert.equal(batch.records.length, 2);
+  assert.equal(batch.stats.truncated_by_charge_limit, false);
+  assert.equal(batch.stats.snapshot_updated, true);
+
+  const mcpRes = await executeRegulatoryDiff({
+    input: { source: 'fda_510k', onlyNew: true, snapshotKey: 'non-ppe-mcp' },
+    actor,
+    kvStore,
+    fetchImpl,
+    sleepImpl: noSleep,
+    now: FIXED_NOW,
+    billingEvent: 'mcp-diff-query',
+  });
+  assert.equal(mcpRes.records.length, 2);
+  assert.equal(mcpRes.stats.truncated_by_charge_limit, false);
+  assert.equal(mcpRes.stats.snapshot_updated, true);
+});
+
+test('Standby MCP forwards X-Actor-Request-ID and serializes concurrent snapshot-default commits', async () => {
+  const actor = createLocalActorShim({ inMemory: true });
+  const seenRequestIds = [];
+  actor.charge = async ({ eventName, count, requestId }) => {
+    seenRequestIds.push(requestId);
+    if (!requestId) {
+      throw new Error(`Missing requestId for multi-tenant charge ${eventName}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    actor._charges.push({ eventName, count, requestId });
+    return { chargedCount: count, eventChargeLimitReached: false };
+  };
+  const kvStore = await actor.openKeyValueStore('default');
+  const fetchImpl = async (url) => {
+    const s = String(url);
+    if (s.includes('510k.json')) {
+      return jsonResponse({
+        meta: { results: { total: 1 } },
+        results: [{ k_number: 'K269001', applicant: 'A', device_name: 'D1', decision_date: '20261221' }],
+      });
+    }
+    return jsonResponse({
+      meta: { results: { total: 1 } },
+      results: [{ recall_number: 'D-1001-2026', classification: 'Class II', status: 'Ongoing', recalling_firm: 'F' }],
+    });
+  };
+
+  const server = createMcpServer({ actor, kvStore, fetchImpl, sleepImpl: noSleep, nowImpl: () => FIXED_NOW });
+  const bound = await server.start(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${bound.port}`;
+  try {
+    const optRes = await fetch(`${baseUrl}/mcp`, { method: 'OPTIONS' });
+    assert.ok(optRes.headers.get('access-control-allow-headers').includes('X-Actor-Request-Id'));
+    assert.ok(optRes.headers.get('access-control-allow-methods').includes('DELETE'));
+
+    const callTool = (id, name, reqId) =>
+      fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Actor-Request-Id': reqId },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: { onlyNew: true } } }),
+      }).then((r) => r.json());
+
+    const [r1, r2] = await Promise.all([
+      callTool(1, 'get_fda_510k_diff', 'req-510k-1'),
+      callTool(2, 'get_fda_recall_alerts', 'req-rec-1'),
+    ]);
+    assert.equal(r1.result.isError, false);
+    assert.equal(r2.result.isError, false);
+    assert.equal(seenRequestIds.length, 2);
+    assert.ok(seenRequestIds.includes('req-510k-1'));
+    assert.ok(seenRequestIds.includes('req-rec-1'));
+
+    const snap = await kvStore.getValue('snapshot-default');
+    assert.deepEqual(
+      Object.keys(snap.records).sort(),
+      ['fda_510k:K269001', 'fda_recalls:D-1001-2026'],
+    );
+
+    const r3 = await callTool(3, 'get_fda_510k_diff', 'req-510k-2');
+    assert.equal(r3.result.structuredContent.records.length, 0);
+    assert.equal(actor._charges.length, 2);
+  } finally {
+    await server.close();
+  }
+});
+
+test('MCP HTTP tools/call returns isError CHARGE_LIMIT_REACHED and leaves KV snapshot unchanged when spend cap blocks all records', async () => {
+  const actor = createLocalActorShim({ inMemory: true });
+  actor.charge = async ({ eventName, count }) => {
+    actor._charges.push({ eventName, count, limited: true });
+    return { chargedCount: 0, eventChargeLimitReached: true };
+  };
+  const kvStore = await actor.openKeyValueStore('mcp');
+  const fetchImpl = async () =>
+    jsonResponse({
+      meta: { results: { total: 1 } },
+      results: [
+        { k_number: 'K269555', applicant: 'CapMed Inc', device_name: 'Infusion Monitor', decision_date: '20261224' },
+      ],
+    });
+
+  const server = createMcpServer({ actor, kvStore, fetchImpl, sleepImpl: noSleep, nowImpl: () => FIXED_NOW });
+  const bound = await server.start(0, '127.0.0.1');
+  const baseUrl = `http://127.0.0.1:${bound.port}`;
+  try {
+    const httpRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Actor-Request-ID': 'req-cap-1' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 42,
+        method: 'tools/call',
+        params: {
+          name: 'get_fda_510k_diff',
+          arguments: { onlyNew: true, snapshotKey: 'mcp-http-cap' },
+        },
+      }),
+    });
+    assert.equal(httpRes.status, 200);
+    const res = await httpRes.json();
+    assert.equal(res.result.isError, true);
+    assert.equal(res.result.structuredContent.errorCode, 'CHARGE_LIMIT_REACHED');
+    assert.equal(res.result.structuredContent.code, 'CHARGE_LIMIT_REACHED');
+    assert.equal(res.result.structuredContent.records.length, 0);
+    assert.equal(res.result.structuredContent.stats.truncated_by_charge_limit, true);
+    assert.equal(res.result.structuredContent.billing.charge_limit_reached, true);
+    assert.equal(res.result.structuredContent.billing.charged_count, 0);
+    assert.equal(JSON.parse(res.result.content[0].text).errorCode, 'CHARGE_LIMIT_REACHED');
+    assert.equal(await kvStore.getValue('snapshot-mcp-http-cap'), null);
+  } finally {
+    await server.close();
   }
 });
